@@ -1,19 +1,28 @@
 import AppKit
 import ApplicationServices
 import ImageIO
+import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-/// Swallows ⌃⌥-clicks while recording and reports where they landed, so pointing at something never presses it.
-/// Needs Accessibility access, like pasting.
+/// Swallows ⌃⌥-clicks and ⌃⌥-drags while recording and reports where they went, so marking something never presses
+/// it. Needs Accessibility access, like pasting. All points are global with a top-left origin (Core Graphics).
 @MainActor
 final class PointerTap {
-    /// Global point of each ⌃⌥-click, top-left origin (Core Graphics).
-    var onPoint: ((CGPoint) -> Void)?
+    /// A ⌃⌥ mouse-down: a click or the start of a drawing.
+    var onBegin: (() -> Void)?
+    /// The drawing so far, each time the mouse moves.
+    var onDraw: (([CGPoint]) -> Void)?
+    /// The mouse was let go: one point for a click, more for a drawing.
+    var onEnd: (([CGPoint]) -> Void)?
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
-    /// A ⌃⌥ mouse-down was swallowed; its drags and mouse-up go too, even if the keys are let go first.
-    private var swallowing = false
+    /// Points since a swallowed ⌃⌥ mouse-down; its drags and mouse-up go too, even if the keys are let go first.
+    /// Empty when no such press is under way.
+    private var stroke: [CGPoint] = []
+    /// A press that strays less than this from where it began is a click.
+    private static let clickSlop: CGFloat = 6
+    private var isDrawing = false
 
     var isRunning: Bool { tap != nil }
 
@@ -45,7 +54,17 @@ final class PointerTap {
         CFMachPortInvalidate(tap)
         self.tap = nil
         source = nil
-        swallowing = false
+        stroke = []
+        isDrawing = false
+    }
+
+    /// Ends the press under way, if any, as if the mouse had been let go.
+    func finishStroke() {
+        guard let start = stroke.first else { return }
+        let points = isDrawing ? stroke : [start]
+        stroke = []
+        isDrawing = false
+        onEnd?(points)
     }
 
     /// True swallows the event.
@@ -55,16 +74,23 @@ final class PointerTap {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         case .leftMouseDown:
+            // A mouse-up missed while the tap was disabled.
+            finishStroke()
             let modifiers = event.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
             guard modifiers == [.maskControl, .maskAlternate] else { return false }
-            swallowing = true
-            let point = event.location
-            // Return to the event system first; the capture takes a moment.
-            Task { @MainActor in self.onPoint?(point) }
+            stroke = [event.location]
+            onBegin?()
             return true
-        case .leftMouseDragged, .leftMouseUp:
-            guard swallowing else { return false }
-            if type == .leftMouseUp { swallowing = false }
+        case .leftMouseDragged:
+            guard let start = stroke.first else { return false }
+            let point = event.location
+            stroke.append(point)
+            if hypot(point.x - start.x, point.y - start.y) >= Self.clickSlop { isDrawing = true }
+            if isDrawing { onDraw?(stroke) }
+            return true
+        case .leftMouseUp:
+            guard !stroke.isEmpty else { return false }
+            finishStroke()
             return true
         default:
             return false
@@ -82,35 +108,85 @@ private func pointerTapCallback(
     return swallow ? nil : Unmanaged.passUnretained(event)
 }
 
-/// The window under a ⌃⌥-click, captured with what was clicked marked on it, and a line saying what that is.
+/// What a ⌃⌥-click or ⌃⌥-drawing marks, captured with the mark on it, and a line saying what that is.
 enum PointerCapture {
     struct Shot {
-        /// The window on screen, AppKit coordinates, for the flight into the pill.
+        /// The captured window or display, AppKit coordinates, for the flight into the pill.
         let rect: CGRect
-        let appName: String
+        /// Nil for a whole display.
+        let appName: String?
         /// What the mark is on, e.g. `button "Save changes" in Safari, http://localhost:3000/settings`.
         let pointer: String
     }
 
-    /// Writes the marked window to `url` as PNG. Nil when there is no window under `point` or the capture fails.
+    /// Writes the marked picture to `url` as PNG: the window under a click (one point), or the window a drawing is on.
+    /// A drawing that isn't on a single window gets its whole display. Nil when there is nothing to capture.
     @MainActor
-    static func capture(at point: CGPoint, to url: URL) async -> Shot? {
-        guard let window = window(at: point) else { return nil }
+    static func capture(_ stroke: [CGPoint], to url: URL) async -> Shot? {
+        guard let start = stroke.first else { return nil }
+        guard stroke.count > 1 else { return await captureClick(at: start, to: url) }
+        let path = inkPath(through: stroke)
+        let center = CGPoint(x: path.boundingBox.midX, y: path.boundingBox.midY)
+        guard let window = window(under: stroke, center: center) else {
+            return await captureDisplay(at: center, ink: path, to: url)
+        }
+        let pid = window.pid
+        let lookup = Task.detached(priority: .userInitiated) { element(at: center, pid: pid) }
+        let image = await image(of: window, at: url)
+        // A drawing can circle several things, so it names the page but not one element.
+        let page = Element(kind: nil, label: nil, frame: nil, url: await lookup.value?.url)
+        guard let image, let marked = stroked(path, on: image, covering: window.bounds), write(marked, to: url) else { return nil }
+        return Shot(
+            rect: appKitRect(window.bounds),
+            appName: window.appName,
+            pointer: describe(page, appName: window.appName, windowTitle: window.title)
+        )
+    }
+
+    @MainActor
+    private static func captureClick(at point: CGPoint, to url: URL) async -> Shot? {
+        guard let window = visibleWindows().first(where: { $0.bounds.contains(point) }) else { return nil }
         let pid = window.pid
         let lookup = Task.detached(priority: .userInitiated) { element(at: point, pid: pid) }
-        await run("/usr/sbin/screencapture", ["-x", "-o", "-l", String(window.id), url.path])
+        let image = await image(of: window, at: url)
         let element = await lookup.value
-        guard let image = loadImage(url) else {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
-        let marked = mark(image, window: window.bounds, point: point, element: element?.frame)
-        guard let marked, write(marked, to: url) else { return nil }
+        let path = clickMark(at: point, element: element?.frame, in: window.bounds)
+        guard let image, let marked = stroked(path, on: image, covering: window.bounds), write(marked, to: url) else { return nil }
         return Shot(
             rect: appKitRect(window.bounds),
             appName: window.appName,
             pointer: describe(element, appName: window.appName, windowTitle: window.title)
         )
+    }
+
+    /// ScreenCaptureKit rather than `screencapture`, because it can leave out Tack's pill and live ink.
+    @MainActor
+    private static func captureDisplay(at point: CGPoint, ink: CGPath, to url: URL) async -> Shot? {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { CGDisplayBounds($0.displayID).contains(point) }) else { return nil }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let own = content.applications.filter { $0.processID == ownPID }
+            let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+            let configuration = SCStreamConfiguration()
+            configuration.width = Int(filter.contentRect.width * CGFloat(filter.pointPixelScale))
+            configuration.height = Int(filter.contentRect.height * CGFloat(filter.pointPixelScale))
+            configuration.showsCursor = false
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            let bounds = CGDisplayBounds(display.displayID)
+            guard let marked = stroked(ink, on: image, covering: bounds), write(marked, to: url) else { return nil }
+            return Shot(rect: appKitRect(bounds), appName: nil, pointer: "the marked spot on the screen")
+        } catch {
+            NSLog("Tack: could not capture the display: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Captures the window alone, whatever is on top of it, using `url` as the scratch file.
+    private static func image(of window: Window, at url: URL) async -> CGImage? {
+        await run("/usr/sbin/screencapture", ["-x", "-o", "-l", String(window.id), url.path])
+        defer { try? FileManager.default.removeItem(at: url) }
+        return loadImage(url)
     }
 
     // MARK: Window
@@ -124,23 +200,34 @@ enum PointerCapture {
         let title: String?
     }
 
-    /// The frontmost ordinary window under `point` that is not Tack's own, such as the pill.
-    private static func window(at point: CGPoint) -> Window? {
+    /// Ordinary windows on screen, front to back, without Tack's own, such as the pill.
+    private static func visibleWindows() -> [Window] {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        for info in infos {
+        return infos.compactMap { info in
             guard (info[kCGWindowLayer as String] as? Int) == 0,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
                   let id = info[kCGWindowNumber as String] as? CGWindowID,
                   let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsInfo), bounds.contains(point),
+                  let bounds = CGRect(dictionaryRepresentation: boundsInfo),
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0
-            else { continue }
+            else { return nil }
             let appName = info[kCGWindowOwnerName as String] as? String
                 ?? NSRunningApplication(processIdentifier: pid)?.localizedName ?? "an app"
             return Window(id: id, pid: pid, bounds: bounds, appName: appName, title: info[kCGWindowName as String] as? String)
         }
-        return nil
+    }
+
+    /// The one window a drawing is on. Circling something at a window's edge may stray a little outside it.
+    private static func window(under stroke: [CGPoint], center: CGPoint) -> Window? {
+        let windows = visibleWindows()
+        guard let window = windows.first(where: { $0.bounds.contains(center) }) else { return nil }
+        let reach = window.bounds.insetBy(dx: -24, dy: -24)
+        let isOnWindow = stroke.allSatisfy { point in
+            guard window.bounds.contains(point) else { return reach.contains(point) }
+            return windows.first { $0.bounds.contains(point) }?.id == window.id
+        }
+        return isOnWindow ? window : nil
     }
 
     // MARK: Accessibility
@@ -291,9 +378,33 @@ enum PointerCapture {
 
     // MARK: Picture
 
+    /// White under red, so a mark shows on any background. Widths are in screen points.
+    static let inkStrokes: [(color: NSColor, width: CGFloat)] = [(.white, 6.3), (.systemRed, 3)]
+
+    /// A smooth line through the points the mouse passed.
+    static func inkPath(through points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first, let last = points.last else { return path }
+        path.move(to: first)
+        for (point, next) in zip(points.dropFirst(), points.dropFirst(2)) {
+            path.addQuadCurve(to: CGPoint(x: (point.x + next.x) / 2, y: (point.y + next.y) / 2), control: point)
+        }
+        path.addLine(to: last)
+        return path
+    }
+
     /// Outlines the clicked element, or rings the click when the element is unknown or most of the window.
-    private static func mark(_ image: CGImage, window: CGRect, point: CGPoint, element: CGRect?) -> CGImage? {
-        let scale = CGFloat(image.width) / window.width
+    private static func clickMark(at point: CGPoint, element: CGRect?, in window: CGRect) -> CGPath {
+        if let element, element.contains(point), element.width >= 4, element.height >= 4,
+           element.width <= window.width * 0.6, element.height <= window.height * 0.5 {
+            return CGPath(roundedRect: element.insetBy(dx: -4, dy: -4), cornerWidth: 6, cornerHeight: 6, transform: nil)
+        }
+        return CGPath(ellipseIn: CGRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32), transform: nil)
+    }
+
+    /// Draws `path`, in screen coordinates, on a picture of the part of the screen in `area`.
+    private static func stroked(_ path: CGPath, on image: CGImage, covering area: CGRect) -> CGImage? {
+        let scale = CGFloat(image.width) / area.width
         let size = CGSize(width: image.width, height: image.height)
         let space = image.colorSpace?.model == .rgb ? image.colorSpace! : CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
@@ -301,24 +412,16 @@ enum PointerCapture {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         context.draw(image, in: CGRect(origin: .zero, size: size))
-        // Window points, top-left origin, like the screen coordinates the rects come in.
+        // Screen points, top-left origin.
         context.translateBy(x: 0, y: size.height)
         context.scaleBy(x: scale, y: -scale)
-        context.translateBy(x: -window.minX, y: -window.minY)
-
-        let path: CGPath
-        if let element, element.contains(point), element.width >= 4, element.height >= 4,
-           element.width <= window.width * 0.6, element.height <= window.height * 0.5 {
-            let outline = element.insetBy(dx: -4, dy: -4)
-            path = CGPath(roundedRect: outline, cornerWidth: 6, cornerHeight: 6, transform: nil)
-        } else {
-            path = CGPath(ellipseIn: CGRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32), transform: nil)
-        }
+        context.translateBy(x: -area.minX, y: -area.minY)
+        context.setLineCap(.round)
         context.setLineJoin(.round)
-        for (color, width) in [(NSColor.white, 6.3), (NSColor.systemRed, 3.0)] {
+        for stroke in inkStrokes {
             context.addPath(path)
-            context.setStrokeColor(color.cgColor)
-            context.setLineWidth(width)
+            context.setStrokeColor(stroke.color.cgColor)
+            context.setLineWidth(stroke.width)
             context.strokePath()
         }
         return context.makeImage()

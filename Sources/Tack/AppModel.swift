@@ -63,6 +63,11 @@ final class AppModel {
     @ObservationIgnored private let screenshots: ScreenshotService
     @ObservationIgnored private let screenshotWatcher = ScreenshotFolderWatcher()
     @ObservationIgnored private let pointerTap = PointerTap()
+    @ObservationIgnored private let ink = InkOverlay()
+    /// When in the recording the ⌃⌥-click or drawing under way began.
+    @ObservationIgnored private var markOffset: TimeInterval = 0
+    /// Clicks and drawings of this recording, some maybe still being captured.
+    @ObservationIgnored private var markTasks: [Task<Void, Never>] = []
     @ObservationIgnored private let paster = Paster()
     @ObservationIgnored private var pill: PillController?
     @ObservationIgnored private var windows: WindowManager?
@@ -113,7 +118,12 @@ final class AppModel {
             ingest(item, dedupe: true, captureAt: recorder.currentOffset)
         }
 
-        pointerTap.onPoint = { [weak self] location in self?.point(at: location) }
+        pointerTap.onBegin = { [weak self] in
+            guard let self else { return }
+            markOffset = recorder.currentOffset
+        }
+        pointerTap.onDraw = { [weak self] stroke in self?.ink.draw(stroke) }
+        pointerTap.onEnd = { [weak self] stroke in self?.addMark(stroke) }
 
         screenshotWatcher.onItem = { [weak self] item, created in
             guard let self, phase == .recording, let startDate = recorder.startDate else { return }
@@ -176,6 +186,8 @@ final class AppModel {
 
     func cancelRecording() {
         guard phase == .recording else { return }
+        markTasks.forEach { $0.cancel() }
+        markTasks = []
         _ = recorder.stop()
         stopLivePreview()
         clipboard.stop()
@@ -236,6 +248,7 @@ final class AppModel {
 
     private func stopRecording() {
         guard phase == .recording, let dir = sessionDir else { return }
+        pointerTap.finishStroke()
         stopLivePreview()
         clipboard.flush()
         clipboard.stop()
@@ -246,10 +259,16 @@ final class AppModel {
         hotkeys.escapeEnabled = false
         let audio = recorder.stop()
         resetLevels()
-        sessionDir = nil
-        let events = captures.sorted { $0.offset < $1.offset }
         let settings = settings
-        Task { await process(audio: audio, events: events, dir: dir, settings: settings) }
+        let marks = markTasks
+        markTasks = []
+        Task {
+            // Something clicked or drawn on right before stopping still belongs to the recording.
+            for mark in marks { await mark.value }
+            sessionDir = nil
+            let events = captures.sorted { $0.offset < $1.offset }
+            await process(audio: audio, events: events, dir: dir, settings: settings)
+        }
     }
 
     /// Loads Parakeet in the background, so the first recording after a launch neither waits for CoreML to load when it
@@ -446,34 +465,34 @@ final class AppModel {
         }
     }
 
-    /// ⌃⌥-clicks are only taken while recording, and only with the setting on.
+    /// ⌃⌥-clicks and drags are only taken while recording, and only with the setting on.
     private func syncPointerTap() {
         guard settings.pointWhileRecording, phase == .recording else {
             pointerTap.stop()
+            ink.clear(fading: false)
             return
         }
         if !pointerTap.start() {
-            lastError = "Pointing with Control + Option + click needs Accessibility access. Allow Tack in System Settings → Privacy & Security → Accessibility."
+            lastError = "Pointing and drawing with Control + Option needs Accessibility access. Allow Tack in System Settings → Privacy & Security → Accessibility."
         }
     }
 
-    /// The window under a ⌃⌥-click joins the recording at the moment of the click, with what was clicked marked.
-    private func point(at location: CGPoint) {
-        guard phase == .recording, let session = recorder.startDate else { return }
-        let offset = recorder.currentOffset
-        Task {
+    /// What was clicked or drawn on joins the recording at the moment the mouse went down, with the mark on it.
+    private func addMark(_ stroke: [CGPoint]) {
+        ink.clear(fading: true)
+        guard phase == .recording else { return }
+        let offset = markOffset
+        markTasks.append(Task {
             let url = ImageFiles.newPNGURL(in: paths.clips, prefix: "pointer")
-            guard let shot = await PointerCapture.capture(at: location, to: url) else {
-                NSSound.beep()
-                return
-            }
-            guard phase == .recording, recorder.startDate == session, let size = ImageFiles.pixelSize(at: url) else {
+            let shot = await PointerCapture.capture(stroke, to: url)
+            guard !Task.isCancelled, let shot, let size = ImageFiles.pixelSize(at: url) else {
                 try? FileManager.default.removeItem(at: url)
+                if !Task.isCancelled { NSSound.beep() }
                 return
             }
             let item = HistoryItem.image(path: url.path, size: size, screenshot: true, sourceApp: shot.appName)
             ingest(item, dedupe: false, captureAt: offset, from: .rect(shot.rect), pointer: shot.pointer)
-        }
+        })
     }
 
     /// Experimental mark-up pass; see `AnnotationEditor`. Esc has to reach the editor, not cancel the recording.
@@ -485,13 +504,13 @@ final class AppModel {
 
     // MARK: History
 
-    /// While recording, a capture belongs to the recording: it becomes a marker in its prompt instead of a History
-    /// item of its own, and flies into the pill from `origin`. Returns nil in that case.
+    /// While recording, and until its last captures are in, a capture belongs to the recording: it becomes a marker in
+    /// its prompt instead of a History item of its own, and flies into the pill from `origin`. Returns nil in that case.
     @discardableResult
     private func ingest(
         _ item: HistoryItem, dedupe: Bool, captureAt offset: TimeInterval?, from origin: FlightOrigin = .mouse, pointer: String? = nil
     ) -> HistoryItem? {
-        if let offset, phase == .recording, let dir = sessionDir, let content = captureContent(of: item) {
+        if let offset, let dir = sessionDir, let content = captureContent(of: item) {
             let event = CaptureEvent(
                 offset: offset, content: adopt(content, into: dir), sourceApp: item.sourceApp, label: item.title, pointer: pointer)
             live.addMarker(capture: event.id, label: Self.markerLabel(for: event.content, after: captures), at: offset)

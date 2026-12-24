@@ -114,7 +114,7 @@ public struct Settings: Codable, Equatable, Sendable {
     /// Experimental: open the mark-up editor for every screenshot Tack takes itself.
     public var annotateScreenshots: Bool = false
     /// ⌃⌥-click while recording captures the window under the pointer, marks what was clicked and names it in the
-    /// prompt. The click never reaches the app.
+    /// prompt; ⌃⌥-drag draws on it instead. Neither reaches the app.
     public var pointWhileRecording: Bool = false
     /// Short cues when a recording starts, a capture lands in it and the prompt is delivered.
     public var soundEffects: Bool = true
@@ -186,7 +186,7 @@ public struct CaptureEvent: Codable, Hashable, Identifiable, Sendable {
     public var sourceApp: String?
     /// Human label, e.g. "Orca screenshot (1408×890)".
     public var label: String?
-    /// What a ⌃⌥-click pointed at in an image capture; see `PromptBlock.image`.
+    /// What a ⌃⌥-click or drawing marks in an image capture; see `PromptBlock.image`.
     public var pointer: String?
 
     public init(
