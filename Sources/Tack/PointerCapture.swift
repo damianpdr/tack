@@ -428,7 +428,8 @@ enum PointerCapture {
     }
 
     private static func loadImage(_ url: URL) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        // Read whole: ImageIO otherwise decodes from the file when the image is drawn, and by then it is gone.
+        guard let data = try? Data(contentsOf: url), let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
