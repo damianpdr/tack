@@ -4,11 +4,11 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-/// Swallows ⌃⌥-clicks and ⌃⌥-drags while recording and reports where they went, so marking something never presses
+/// Swallows ⌃-clicks and ⌃-drags while recording and reports where they went, so marking something never presses
 /// it. Needs Accessibility access, like pasting. All points are global with a top-left origin (Core Graphics).
 @MainActor
 final class PointerTap {
-    /// A ⌃⌥ mouse-down: a click or the start of a drawing.
+    /// A ⌃ mouse-down: a click or the start of a drawing.
     var onBegin: (() -> Void)?
     /// The drawing so far, each time the mouse moves.
     var onDraw: (([CGPoint]) -> Void)?
@@ -17,7 +17,7 @@ final class PointerTap {
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
-    /// Points since a swallowed ⌃⌥ mouse-down; its drags and mouse-up go too, even if the keys are let go first.
+    /// Points since a swallowed ⌃ mouse-down; its drags and mouse-up go too, even if the keys are let go first.
     /// Empty when no such press is under way.
     private var stroke: [CGPoint] = []
     /// A press that strays less than this from where it began is a click.
@@ -76,8 +76,8 @@ final class PointerTap {
         case .leftMouseDown:
             // A mouse-up missed while the tap was disabled.
             finishStroke()
-            let modifiers = event.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
-            guard modifiers == [.maskControl, .maskAlternate] else { return false }
+            // Other modifiers may be down too: a held record shortcut is push-to-talk.
+            guard event.flags.contains(.maskControl) else { return false }
             stroke = [event.location]
             onBegin?()
             return true
@@ -108,7 +108,7 @@ private func pointerTapCallback(
     return swallow ? nil : Unmanaged.passUnretained(event)
 }
 
-/// What a ⌃⌥-click or ⌃⌥-drawing marks, captured with the mark on it, and a line saying what that is.
+/// What a ⌃-click or ⌃-drawing marks, captured with the mark on it, and a line saying what that is.
 enum PointerCapture {
     struct Shot {
         /// The captured window or display, AppKit coordinates, for the flight into the pill.

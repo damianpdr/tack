@@ -113,11 +113,11 @@ private struct GeneralSettings: View {
                 Toggle("Capture clipboard copies", isOn: $model.settings.captureClipboardWhileRecording)
                 Toggle("Capture macOS screenshots saved to disk", isOn: $model.settings.captureSystemScreenshots)
                 Toggle("Mark up screenshots before adding them (experimental)", isOn: $model.settings.annotateScreenshots)
-                Toggle("Point and draw with Control + Option", isOn: $model.settings.pointWhileRecording)
+                Toggle("Point and draw with Control", isOn: $model.settings.pointWhileRecording)
             } header: {
                 Text("While recording")
             } footer: {
-                SettingsFootnote("Hold Control + Option and click to point at something, or drag to draw around it. Each adds the window to the prompt with your mark on it, and the page address in browsers. A click also names what you clicked, such as the button or link text. Neither reaches the app.")
+                SettingsFootnote("Hold Control and click to point at something, or drag to draw around it. Each adds the window to the prompt with your mark on it, and the page address in browsers. A click also names what you clicked, such as the button or link text. Neither reaches the app, so Control-click doesn't open menus while you record; right-click still does.")
             }
             Section {
                 Picker("Figure size", selection: $model.settings.maxFigureDimension) {

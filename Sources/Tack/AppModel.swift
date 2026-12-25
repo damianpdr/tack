@@ -64,7 +64,7 @@ final class AppModel {
     @ObservationIgnored private let screenshotWatcher = ScreenshotFolderWatcher()
     @ObservationIgnored private let pointerTap = PointerTap()
     @ObservationIgnored private let ink = InkOverlay()
-    /// When in the recording the ⌃⌥-click or drawing under way began.
+    /// When in the recording the ⌃-click or drawing under way began.
     @ObservationIgnored private var markOffset: TimeInterval = 0
     /// Clicks and drawings of this recording, some maybe still being captured.
     @ObservationIgnored private var markTasks: [Task<Void, Never>] = []
@@ -465,7 +465,7 @@ final class AppModel {
         }
     }
 
-    /// ⌃⌥-clicks and drags are only taken while recording, and only with the setting on.
+    /// ⌃-clicks and drags are only taken while recording, and only with the setting on.
     private func syncPointerTap() {
         guard settings.pointWhileRecording, phase == .recording else {
             pointerTap.stop()
@@ -473,7 +473,7 @@ final class AppModel {
             return
         }
         if !pointerTap.start() {
-            lastError = "Pointing and drawing with Control + Option needs Accessibility access. Allow Tack in System Settings → Privacy & Security → Accessibility."
+            lastError = "Pointing and drawing with Control needs Accessibility access. Allow Tack in System Settings → Privacy & Security → Accessibility."
         }
     }
 
