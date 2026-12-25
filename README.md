@@ -70,7 +70,7 @@ Tack records from the macOS default input, which switches to AirPods as soon as 
 
 ### Pointing and drawing
 
-Turn on *Settings → General → While recording → Point and draw with Control + Option* (off by default). While recording, hold Control + Option and click anything on screen: "make this smaller", click, "and this should use the accent colour", click. Each click adds the window under the pointer as a figure, with what you clicked outlined in red, and names it after the figure's path:
+Turn on *Settings → General → While recording → Point and draw with Control* (off by default). While recording, hold Control and click anything on screen: "make this smaller", click, "and this should use the accent colour", click. Each click adds the window under the pointer as a figure, with what you clicked outlined in red, and names it after the figure's path:
 
 ```
 make this smaller [figure 1] and this should use the accent colour [figure 2]
@@ -87,7 +87,7 @@ Drag instead of clicking to draw: circle a few things, underline a line, connect
 [figure 3]: /Users/me/.tack/sessions/…/figure-3.png — pointing at the marked spot in Google Chrome, http://localhost:3000/settings
 ```
 
-A drawing across several windows, or on the desktop, adds a picture of the whole display.
+Control-click opens no menus while you record; right-click still does. A drawing across several windows, or on the desktop, adds a picture of the whole display.
 
 ### Pill style
 
@@ -118,7 +118,7 @@ TypeError: cannot read properties of undefined
 
 - Figure and file paths are absolute. A path that contains spaces is wrapped in `<…>`.
 - If the only thing captured is one image and nothing was said, the bare image path is pasted.
-- A figure added with Control + Option + click or drag ends its line with what it points at. Apps that get the pictures instead of paths get those lines on their own, after the text.
+- A figure added with Control + click or drag ends its line with what it points at. Apps that get the pictures instead of paths get those lines on their own, after the text.
 
 How the paste depends on the frontmost app:
 
@@ -143,8 +143,8 @@ cat ~/.tack/latest/prompt.md
 | `⌃⌥3` | Full-screen screenshot |
 | `⌃⌥V` | History window |
 | `Esc` | Cancel the current recording |
-| Control + Option + click | While recording, point at something on screen (when turned on in Settings) |
-| Control + Option + drag | While recording, draw on the screen (same setting) |
+| Control + click | While recording, point at something on screen (when turned on in Settings) |
+| Control + drag | While recording, draw on the screen (same setting) |
 
 All of them can be changed in *Settings → General*. The defaults all use `⌃⌥`, which types no characters and is free in window managers like Rectangle and Magnet. Only one app can register each shortcut; if another app already uses one, Settings marks it.
 
