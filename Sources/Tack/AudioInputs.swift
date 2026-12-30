@@ -1,4 +1,5 @@
 import CoreAudio
+import Dispatch
 import Observation
 
 /// Core Audio input devices: the list Settings offers and the lookups the recorder binds with.
@@ -8,6 +9,10 @@ enum AudioInputs {
         let uid: String
         let name: String
     }
+
+    /// For listeners active while recording. Core Audio waits for them, sometimes on the audio thread that the main
+    /// thread is waiting for in turn, so they must not run on the main queue.
+    static let listenerQueue = DispatchQueue(label: "com.damianpdr.tack.audio-listeners")
 
     static let devicesAddress = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDevices,

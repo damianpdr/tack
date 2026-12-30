@@ -16,7 +16,7 @@ enum AudioRecorderError: LocalizedError {
 
 /// Captures the chosen microphone, or the default input, as 16 kHz mono Float32 in memory. When the input changes
 /// mid-recording (AirPods connecting, a USB mic unplugged), it moves to the new input and keeps appending to the same
-/// samples. Samples arrive on the audio render thread; everything else is main-thread.
+/// samples. Samples arrive on the microphone's queue; everything else is main-thread.
 final class AudioRecorder: @unchecked Sendable {
     /// Called on the main thread about 30 times per second while recording, level 0...1.
     var onLevel: ((Float) -> Void)?
@@ -32,10 +32,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// Bluetooth inputs take a moment to settle after a switch, so a failed restart is tried again a few times.
     private static let restartAttempts = 4
 
-    private var engine: AVAudioEngine?
-    /// The device the running engine records from.
-    private var boundDevice: AudioDeviceID?
-    private var configurationObserver: NSObjectProtocol?
+    private var microphone: MicrophoneUnit?
     private var inputListener: AudioObjectPropertyListenerBlock?
     private var restartScheduled = false
     private let lock = NSLock()
@@ -67,7 +64,7 @@ final class AudioRecorder: @unchecked Sendable {
             levelCount = 0
             meter = VoiceMeter()
         }
-        try startEngine()
+        try startMicrophone()
         startDate = Date()
         observeInputChanges()
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.emitLevel() }
@@ -79,7 +76,7 @@ final class AudioRecorder: @unchecked Sendable {
         stopObservingInputChanges()
         levelTimer?.invalidate()
         levelTimer = nil
-        stopEngine()
+        stopMicrophone()
         startDate = nil
         return lock.withLock {
             let audio = PCMAudio(samples: samples)
@@ -94,49 +91,22 @@ final class AudioRecorder: @unchecked Sendable {
         microphoneUID.flatMap(AudioInputs.device(uid:)) ?? AudioInputs.defaultInput()
     }
 
-    /// A new engine binds to the target device in its current format; an engine keeps the device it started on, and
-    /// stops for good when that device goes away or changes format.
-    private func startEngine() throws {
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let device = targetDevice()
-        // Pinned even when it is the default, so the engine never follows a new default on its own.
-        if var device {
-            guard let unit = input.audioUnit else { throw AudioRecorderError.noInputDevice }
-            let status = AudioUnitSetProperty(
-                unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device,
-                UInt32(MemoryLayout<AudioDeviceID>.size))
-            guard status == noErr else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
-        }
-        // The device's own format: after pinning, `outputFormat` can still carry the previous device's sample rate, and
-        // a tap in that format receives nothing.
-        let inputFormat = input.inputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else { throw AudioRecorderError.noInputDevice }
+    private func startMicrophone() throws {
+        guard let device = targetDevice() else { throw AudioRecorderError.noInputDevice }
+        let microphone = try MicrophoneUnit(device: device)
         guard let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: PCMAudio.sampleRate, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: inputFormat, to: outputFormat)
+              let converter = AVAudioConverter(from: microphone.format, to: outputFormat)
         else { throw AudioRecorderError.unsupportedFormat }
-        converter.downmix = true
-
-        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            self?.append(buffer, converter: converter, outputFormat: outputFormat)
-        }
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            throw error
-        }
-        self.engine = engine
-        boundDevice = device
+        try microphone.start(
+            onBuffer: { [weak self] buffer in self?.append(buffer, converter: converter, outputFormat: outputFormat) },
+            onChange: { [weak self] in self?.inputsChanged() }
+        )
+        self.microphone = microphone
     }
 
-    private func stopEngine() {
-        guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        self.engine = nil
-        boundDevice = nil
+    private func stopMicrophone() {
+        microphone?.stop()
+        microphone = nil
     }
 
     // MARK: Input changes
@@ -144,37 +114,30 @@ final class AudioRecorder: @unchecked Sendable {
     /// Listened to on the system object: a new default input, and devices plugged in or out.
     private static let inputAddresses = [AudioInputs.defaultInputAddress, AudioInputs.devicesAddress]
 
+    /// AirPods connecting while the built-in mic is chosen leave it alone, and the chosen mic plugged back in takes
+    /// over from the default.
+    private func inputsChanged() {
+        if let microphone, microphone.isRecording, microphone.device == targetDevice() { return }
+        scheduleRestart(attempt: 1)
+    }
+
     private func observeInputChanges() {
-        configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
-        ) { [weak self] notification in
-            // Pinning the input posts one of these right after the start while the engine keeps running; a real
-            // change (the device gone, a new format) stops the engine.
-            guard let self, let engine, notification.object as AnyObject === engine,
-                  !engine.isRunning || targetDevice() != boundDevice
-            else { return }
-            scheduleRestart(attempt: 1)
-        }
-        // Only a change of target matters here: AirPods connecting while the built-in mic is chosen leave it alone,
-        // and the chosen mic plugged back in takes over from the default.
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self, targetDevice() != boundDevice else { return }
-            scheduleRestart(attempt: 1)
+            DispatchQueue.main.async { self?.inputsChanged() }
         }
         for address in Self.inputAddresses {
             var address = address
-            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, AudioInputs.listenerQueue, listener)
         }
         inputListener = listener
     }
 
     private func stopObservingInputChanges() {
-        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
-        configurationObserver = nil
         if let inputListener {
             for address in Self.inputAddresses {
                 var address = address
-                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, inputListener)
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &address, AudioInputs.listenerQueue, inputListener)
             }
         }
         inputListener = nil
@@ -187,15 +150,15 @@ final class AudioRecorder: @unchecked Sendable {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(attempt == 1 ? 150 : 500)) { [weak self] in
             guard let self else { return }
             restartScheduled = false
-            restartEngine(attempt: attempt)
+            restartMicrophone(attempt: attempt)
         }
     }
 
-    private func restartEngine(attempt: Int) {
+    private func restartMicrophone(attempt: Int) {
         guard startDate != nil else { return }
-        stopEngine()
+        stopMicrophone()
         do {
-            try startEngine()
+            try startMicrophone()
         } catch {
             if attempt < Self.restartAttempts {
                 scheduleRestart(attempt: attempt + 1)
